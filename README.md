@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A lightweight command-line tool to archive your Grok Imagine media locally, with optional prompt and generation metadata. Designed for macOS and Windows; uses Python's standard library and the system `curl`.
+A lightweight command-line tool that downloads your Grok Imagine media and saves available prompts and generation settings in `metadata.json`. It uses Python's standard library and the system `curl` on macOS and Windows.
 
 This is an unofficial tool using Grok's web endpoints. The available assets, response formats, and authentication requirements can change.
 
@@ -12,14 +12,14 @@ This is an unofficial tool using Grok's web endpoints. The available assets, res
 - Download concurrently, retry failed transfers and rate-limited asset-list pages, and check file sizes when the API provides them.
 - Skip files already present with the expected size, so you can rerun the command after an interruption.
 - Write a UTF-8 `metadata.json` index and preserve generation metadata for valid local files.
-- Optionally retrieve prompts and generation settings from the source conversations.
+- Look up missing generation settings, including prompts, in source conversations by default.
 
 ## Scope
 
 The download scope is the assets returned for your account by `/rest/assets` with `workspaceKind=WORKSPACE_KIND_IMAGINE_ALL`. The tool follows pagination, skips entries marked deleted, and downloads the listed generated media and uploaded references.
 
 - This asset listing is not a precise export of Saved or Liked posts. It does not guarantee access to every historical asset, variant, HD version, or step in a video extension chain. Deleted or unlisted assets cannot be newly retrieved by this tool.
-- `--prompts` makes a best-effort lookup in source conversations for eligible complete local files. It does not guarantee a prompt for every file.
+- Source-conversation lookups require a complete local generated file with both a conversation ID and a response ID. Prompt availability depends on what Grok saved in that conversation.
 - The project focuses on local downloads and metadata. It does not provide a gallery UI, generate media, modify or delete cloud content, or automate browser sign-in.
 
 ## Requirements
@@ -46,14 +46,14 @@ Run these commands from the project directory:
 
 ~~~bash
 uv run main.py
-uv run main.py --prompts
+uv run main.py --no-prompts
 uv run main.py --help
 ~~~
 
 | Command option | Behavior |
 | --- | --- |
-| No options | Fetch the asset list, download media, and write metadata. |
-| `--prompts` | Also look up generation settings for eligible downloaded files. |
+| No options, or `--prompts` | Download media, look up missing generation settings for eligible files, and write `metadata.json`. |
+| `--no-prompts` | Skip source-conversation lookups. Prompts and settings from the asset list or local cache are still saved. |
 
 Every run downloads missing or incomplete media, skips complete local files, and updates `metadata.json`.
 
@@ -67,7 +67,7 @@ Without uv, use `python3 main.py` on macOS or `python main.py` on Windows with t
 | `--dest PATH` | `output/` in the project directory | Destination directory. |
 | `--ua TEXT` | Detected local Chrome User-Agent | User-Agent of the browser that exported the cookies. |
 | `--workers N` | `6` | Positive number of concurrent media downloads. |
-| `--prompts` | Disabled | Look up generation metadata when neither the asset list nor the local cache provides any. |
+| `--prompts` / `--no-prompts` | `--prompts` | Control source-conversation lookups when both the asset list and the local cache lack generation metadata. |
 
 The default paths are relative to the script, not the current working directory. Custom paths support `~`.
 
@@ -86,7 +86,9 @@ output/
 └── metadata.json   Index of complete local files
 ~~~
 
-Files use `YYYYMMDD-HHMMSS_<asset-ID-prefix>.<extension>`, where the time is the asset's creation time in UTC. The ID prefix starts at eight characters and is extended if a filename collision occurs within the listing. In API-provided name parts, characters other than letters, digits, `_`, and `-` are replaced with `_`, and unrecognized extensions become `.bin`.
+Files use `YYYYMMDD-HHMMSS_<asset-ID-prefix>.<extension>`, with the asset's creation time in UTC. The downloader reuses indexed filenames. For a new file, the ID prefix starts at eight characters. If another asset in the local index or current listing already uses that name, the downloader extends the prefix and adds a numeric suffix if the full ID still collides. In the timestamp and ID, characters other than letters, digits, `_`, and `-` become `_`.
+
+The downloader uses the mapped extension for a recognized MIME type. For other types, it keeps the source filename's extension if it has 1–10 alphanumeric characters or underscores after the dot. Missing or invalid extensions fall back to `.bin`.
 
 Each metadata record contains:
 
@@ -103,7 +105,7 @@ If migrating from a version that used `~/Downloads/grok-imagine`, move that dire
 
 ## Prompt lookup
 
-The asset listing may omit generation settings. With `--prompts`, the script looks up the originating user message through the source conversation's `response-node` and `load-responses` endpoints.
+When both the asset list and the local cache lack generation settings, the script looks up the originating user message through the source conversation's `response-node` and `load-responses` endpoints by default.
 
 - Only complete local generated files with source conversation/response IDs and no generation metadata from either the asset list or the local cache are eligible. Files with any generation metadata are skipped even if their prompt is missing. Uploaded references are excluded.
 - Lookups are grouped by conversation, with up to two read requests per conversation and at most three conversations processed concurrently.
@@ -112,13 +114,13 @@ The asset listing may omit generation settings. With `--prompts`, the script loo
 
 ## Reliability and limitations
 
-- Downloads go to a `.part` file and are renamed after a successful transfer and size check. Failed files are retried; rerunning skips complete files and restarts incomplete transfers. HTTP Range resume is not implemented.
-- A transfer is abandoned when it stalls (below 1 KiB/s for 60 seconds) rather than after a fixed time, so large files on slow connections can still finish.
+- Downloads go to a `.part` file and are renamed after a successful transfer and size check. A file gets up to three attempts for transient failures or an incomplete transfer. HTTP 401, 403, or 404 marks that file as failed and the other downloads continue. Rerunning skips complete files and restarts incomplete transfers from the beginning.
+- Each media transfer has a one-hour limit per attempt. It also stops if its speed stays below 1 KiB/s for 60 seconds.
 - Validation compares byte counts, not hashes. If the API reports no size or zero, the script only checks that the file is nonempty; it cannot verify completeness.
 - Duplicate asset IDs are skipped within a listing; identical content under different IDs is not deduplicated. Entries without an asset ID, MIME type, creation time, or storage key are skipped with a warning.
-- Ctrl+C stops the run promptly: no new transfers or retries start, unfinished `.part` files are removed, metadata for complete files is written, and the exit status is 130. A forced process termination may prevent this cleanup.
+- Ctrl+C stops new requests and retries. The command waits for in-flight requests to finish or stop, then exits with status 130. If downloading has started, it cleans up unfinished `.part` files from those transfers and writes `metadata.json` for complete files before exiting. Forcibly ending the process can interrupt cleanup.
 - Media download failures and an incomplete asset listing produce exit status 1. Prompt lookup failures can leave a successful media archive with incomplete generation metadata.
-- The tool follows pagination until no next-page token remains. Asset-list pages that fail with HTTP 429, 5xx, or a network error are retried with pauses growing from 5 to 120 seconds, and the remaining pages are paced once Grok rate-limits the listing. If the listing still ends early or a page token repeats, the assets already listed are downloaded and indexed before the run reports the incomplete listing; rerun later to complete the archive. The archive reflects what the endpoint returns for your account.
+- Each asset-list page gets up to six attempts on transient failures. Retry delays grow from 5 to 120 seconds and honor a longer `Retry-After`. After a 429, the downloader also pauses between subsequent pages. If a page has an invalid format, a token repeats, or retries run out, the downloader archives the assets already listed and reports the incomplete listing. Rerun later to complete the archive.
 
 ## Troubleshooting
 
@@ -129,7 +131,7 @@ The asset listing may omit generation settings. With `--prompts`, the script loo
 | HTTP 000 or a curl error | Check connectivity, curl availability, and proxy settings. Set `HTTPS_PROXY` explicitly if your connection requires a proxy. |
 | Cannot read metadata.json | Restore or back up the existing file before rebuilding it. The script checks the file before contacting Grok and stops rather than overwriting an unreadable or invalid metadata file. |
 | Cookie path contains `=` | curl reads an argument containing `=` as cookie data rather than a file name. Move or rename the cookie file or its folder. |
-| Missing prompts | Use `--prompts`; the file must already be complete locally and its source conversation must be accessible. |
+| Missing prompts | Check that the local file is complete and its source conversation is accessible. If you used `--no-prompts`, rerun `uv run main.py` to enable lookups. |
 | `?` characters in redirected Windows console output | Set `PYTHONUTF8=1` before running. Metadata is always written as UTF-8. |
 
 Proxy examples (replace the port with your local proxy's port):
@@ -152,8 +154,6 @@ uv run main.py
 `main.py` is the entry point; `download.py` contains the implementation.
 
 The current project version is **0.1.0**. Offline tests cover downloader behavior with simulated responses; they do not establish current Grok compatibility or complete account coverage.
-
-On 2026-10-31, a live-account smoke test on Windows successfully fetched one asset-list page and downloaded one generated MP4. Its byte count matched the API-reported size, and its metadata was saved. The same video's prompt and generation settings were also retrieved through two conversation-read requests and saved to `metadata.json`. Full pagination, full-account downloads, and end-to-end CLI checks on both target platforms remain unverified with a live account.
 
 Run the offline regression tests without Grok credentials:
 

@@ -3,13 +3,15 @@
 import argparse, concurrent.futures, contextlib, json, os, plistlib, re, shutil, signal, subprocess, sys, tempfile
 import threading, time, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 HOME = os.path.expanduser("~")
 ROOT = os.path.dirname(os.path.abspath(__file__))  # project root: the cookie and output/ live here
 COOKIES = os.path.join(ROOT, "grok.com_cookies.txt")
 DEST = os.path.join(ROOT, "output")
 WORKERS = 6
-PROMPT_WORKERS = 3  # --prompts lookups stay gentle on the chat API
+PROMPT_WORKERS = 3  # Limit concurrent source-conversation lookups.
 UA = ""  # set in main(): --ua, else built from the local Chrome version
 GEN_KEYS = ("genType", "prompt", "model", "aspectRatio", "duration", "resolution")
 
@@ -17,13 +19,9 @@ EXT = {"video/mp4": ".mp4", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/pn
 UNSAFE_NAME_CHARS = re.compile(r"[^\w-]")  # file name parts come from the API: no separators, dots or colons
 SAFE_EXT = re.compile(r"\.\w{1,10}")
 
-# A transfer is abandoned when it stalls (below STALL_RATE bytes/s for STALL_TIME s), not after a fixed time:
-# a large video on a slow link may need longer than any fixed limit, and each attempt restarts from zero.
-# MAX_TIME is only a backstop.
+# Each transfer has both a low-speed timeout and a per-attempt time limit.
 STALL_RATE, STALL_TIME, MAX_TIME = 1024, 60, 3600
-# Asset-list pages are retried on rate limits and transient failures, after curl's own two quick retries
-# (which already honour Retry-After).
-RETRYABLE = ("429", "500", "502", "503", "504", "000")
+RETRYABLE = ("000", "408", "429", "500", "502", "503", "504", "522", "524")
 LISTING_BACKOFF = (5, 15, 30, 60, 120)  # seconds
 
 STOP = threading.Event()  # set on Ctrl+C: no new transfer or retry starts
@@ -67,19 +65,17 @@ def chrome_ua():
     return UA_FMT.format(UA_OS[sys.platform], major) if major.isdigit() else None
 
 
-def curl(url, out=None, timeout=None, data=None, retry=2):
-    """Run curl. Returns (stdout ending with the 3-digit HTTP status, stderr text).
-    timeout=None means no fixed limit: only stall detection and the MAX_TIME backstop apply."""
-    # -f: no body on HTTP errors, so a retried 429/5xx can't leave an error page in front of the real output.
+def curl(url, out=None, timeout=None, data=None):
+    """Run one transfer. Stdout contains the body (or headers for file output) and the HTTP status."""
     # No --compressed: older Windows 10 curl.exe is built without zlib and rejects that option.
     # Only long-standing options are used, so older curl.exe builds on Windows 10 keep working.
     cmd = ["curl", "-fsS", "-b", COOKIES, "-A", UA, "-H", "referer: https://grok.com/",
            "--connect-timeout", "30", "--speed-limit", str(STALL_RATE), "--speed-time", str(STALL_TIME),
-           "--max-time", str(timeout or MAX_TIME), "--retry", str(retry), "--retry-delay", "2",
+           "--max-time", str(timeout or MAX_TIME), "--retry", "0",
            "-w", "%{http_code}", url]
     if data is not None:  # JSON body via stdin (no Windows command-line length limit) -> POST
         cmd += ["-H", "content-type: application/json", "--data-binary", "@-"]
-    cmd += ["-o", out] if out else ["-o", "-"]
+    cmd += ["-D", "-", "-o", out] if out else ["-o", "-"]
     r = subprocess.run(cmd, input=None if data is None else json.dumps(data).encode(), capture_output=True)
     err = r.stderr.decode("utf-8", "replace")
     if r.returncode in INTERRUPTED:  # Ctrl+C reached curl too: stop the run instead of retrying
@@ -90,8 +86,28 @@ def curl(url, out=None, timeout=None, data=None, retry=2):
         # Keep HTTP errors so callers can distinguish expired cookies and rate limits.
         code = r.stdout[-3:]
         status = code if code.isdigit() and int(code) >= 400 else b"000"
-        return status, f"curl exited with code {r.returncode}: {err}"
+        headers = r.stdout[:-3] if out else b""
+        return headers + status, f"curl exited with code {r.returncode}: {err}"
     return r.stdout, err
+
+
+def retry_delay(headers, fallback):
+    """Use the final HTTP response's Retry-After as a minimum delay."""
+    for line in reversed(headers.splitlines()):
+        if line.startswith(b"HTTP/"):  # any earlier headers belong to a proxy or an interim response
+            break
+        if line.lower().startswith(b"retry-after:"):
+            value = line.partition(b":")[2].strip()
+            try:
+                if value.isdigit():
+                    return max(fallback, float(value))
+                when = parsedate_to_datetime(value.decode("ascii"))
+                if when.tzinfo is None:  # the asctime form of an HTTP-date is also UTC
+                    when = when.replace(tzinfo=timezone.utc)
+                return max(fallback, when.timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError, OSError):
+                break
+    return fallback
 
 
 def fetch_page(url, page):
@@ -99,12 +115,11 @@ def fetch_page(url, page):
     Returns (data, code, err, throttled); data is None if the page could not be read."""
     throttled, waits = False, list(LISTING_BACKOFF)
     while True:
-        # curl can truncate an output file on retry, but cannot rewind stdout.
         with tempfile.TemporaryDirectory() as tmp:
             response_path = os.path.join(tmp, "manifest.json")
             body, err = curl(url, out=response_path)
             code = body[-3:].decode()
-            throttled = throttled or code == "429" or "error: 429" in err  # curl may have retried a 429 itself
+            throttled = throttled or code == "429"
             if code == "200":
                 try:
                     with open(response_path, "rb") as f:
@@ -118,8 +133,10 @@ def fetch_page(url, page):
             raise KeyboardInterrupt
         if code not in RETRYABLE or not waits:
             return None, code, err, throttled
-        wait = waits.pop(0)
-        print(f"  manifest page {page}: HTTP {code}, retrying in {wait}s", file=sys.stderr)
+        wait = retry_delay(body[:-3], waits.pop(0))
+        if wait > threading.TIMEOUT_MAX:
+            return None, code, "Retry-After exceeds the platform's maximum wait", throttled
+        print(f"  manifest page {page}: HTTP {code}, retrying in {wait:g}s", file=sys.stderr)
         time.sleep(wait)  # main thread: Ctrl+C interrupts this sleep on every platform
 
 
@@ -147,9 +164,11 @@ def fetch_manifest():
             if not all_assets:
                 sys.exit(1)
             raise ListingIncomplete(all_assets, f"page {page+1}: HTTP {code}")
-        batch = data.get("assets") or []
-        token = data.get("nextPageToken") or ""
-        if not isinstance(batch, list) or not isinstance(token, str):
+        batch = data.get("assets")
+        token = data.get("nextPageToken")
+        if batch is None:
+            batch = []
+        if not isinstance(batch, list) or (token is not None and not isinstance(token, str)):
             raise ListingIncomplete(all_assets, f"page {page+1}: unexpected response format")
         all_assets += batch
         page += 1
@@ -183,10 +202,16 @@ def gen_info(a):
     }
 
 
-def plan(assets):
-    """Map each asset to a destination path; dedupe filename collisions.
+def plan(assets, old=()):
+    """Map each asset to its archive path and merge its saved generation settings.
     Entries without the required fields are skipped with a warning instead of aborting the run."""
-    used, seen, items, skipped = set(), set(), [], []
+    previous = {r["id"]: r for r in old if isinstance(r.get("id"), str)}
+    owners = {}
+    for aid, row in previous.items():
+        if isinstance(row.get("file"), str):
+            file_key = row["file"].casefold()
+            owners[file_key] = aid if file_key not in owners else None  # a shared old path has no certain owner
+    seen, items, skipped = set(), [], []
     for a in assets:
         try:
             if a.get("isDeleted"):
@@ -204,37 +229,43 @@ def plan(assets):
             continue
         seen.add(aid)
         source_name = a.get("name")
-        ext = EXT.get(mime) or (os.path.splitext(source_name)[1] if isinstance(source_name, str) else "") or ".bin"
+        ext = EXT.get(mime) or (os.path.splitext(source_name)[1] if isinstance(source_name, str) else "")
         if not SAFE_EXT.fullmatch(ext):
             ext = ".bin"
         gen = a.get("fileSource") == "IMAGINE_GENERATED_FILE_SOURCE"
         sub = "uploads" if not gen else ("video" if mime == "video/mp4" else "image")
-        # Unchanged for well-formed data (UTC timestamps, UUIDs), so existing archives keep their file names.
         ts = UNSAFE_NAME_CHARS.sub("_", created.replace("-", "").replace(":", "").replace("T", "-")[:15])
         sid = UNSAFE_NAME_CHARS.sub("_", aid)
-        n = 8
-        while True:
-            name = f"{ts}_{sid[:n]}{ext}"
-            rel = f"{sub}/{name}"  # always "/", so metadata.json is the same on Mac and Windows
-            if rel not in used or n >= len(sid):
-                break
-            n += 4
-        k = 2
-        while rel in used:  # only possible when one ID is a prefix of another
-            name = f"{ts}_{sid}_{k}{ext}"
-            rel, k = f"{sub}/{name}", k + 1
-        used.add(rel)
+        prefix = f"{sub}/{ts}_"
+        prefix_length, number = 8, 2
+        rel = f"{prefix}{sid[:prefix_length]}{ext}"
+        cached = previous.get(aid, {})
+        saved = cached.get("file")
+        if isinstance(saved, str) and saved.startswith(prefix) and saved.endswith(ext):
+            suffix = saved[len(prefix):-len(ext)]
+            if suffix and not UNSAFE_NAME_CHARS.search(suffix):
+                rel = saved  # keep an extended name even if the other asset is no longer listed
+        while owners.get(rel.casefold(), aid) != aid:
+            if prefix_length < len(sid):
+                prefix_length += 4
+                rel = f"{prefix}{sid[:prefix_length]}{ext}"
+            else:
+                rel = f"{prefix}{sid}_{number}{ext}"
+                number += 1
+        owners[rel.casefold()] = aid
+        gen = {k: cached[k] for k in GEN_KEYS if cached.get(k) not in (None, "")}
+        gen.update((k, v) for k, v in gen_info(a).items() if v not in (None, ""))
         items.append({
             "url": "https://assets.grok.com/" + key,
-            "path": os.path.join(DEST, sub, name),
+            "path": os.path.join(DEST, *rel.split("/")),
             "rel": rel,
             "size": size,
             "id": aid,
             "mime": mime,
             "created": created,
             "w": a.get("width"), "h": a.get("height"),
-            "gen": gen_info(a),
-            "conv": a.get("sourceConversationId"), "resp": a.get("responseId"),  # for --prompts
+            "gen": gen,
+            "conv": a.get("sourceConversationId"), "resp": a.get("responseId"),
         })
     if skipped:
         shown = ", ".join(str(s) for s in skipped[:5]) + (" ..." if len(skipped) > 5 else "")
@@ -258,21 +289,12 @@ def load_metadata():
 
 def chat_api(url, data=None):
     """One request to a grok.com chat endpoint, no retries; returns (http_code, json or None)."""
-    body, _ = curl(url, timeout=60, data=data, retry=0)
+    body, _ = curl(url, timeout=60, data=data)
     code = body[-3:].decode()
     try:
         return code, json.loads(body[:-3]) if code == "200" else None
     except ValueError:
         return code, None
-
-
-def pause(seconds, step=0.25):
-    """Sleep in a worker thread, ending early on Ctrl+C. Returns True if the run is stopping."""
-    for _ in range(max(1, round(seconds / step))):
-        if STOP.is_set():
-            return True
-        time.sleep(step)
-    return STOP.is_set()
 
 
 def run_pool(fn, items, workers, handle):
@@ -308,9 +330,9 @@ def run_pool(fn, items, workers, handle):
 
 
 def fetch_prompts(items):
-    """--prompts: when the asset list omits mediaGenInput, try the message that started each
-    generation. Per source conversation: response-node (who replied to what), then
-    load-responses for the parent human messages. Stops on 401/403/429; downloads are unaffected."""
+    """Look up missing generation settings in the user messages that requested the media.
+    Group requests by conversation to fetch response nodes, then load the parent messages.
+    Stop new lookups on HTTP 401, 403, or 429."""
     todo = {}
     for it in items:
         if not it["gen"] and it["conv"] and it["resp"] and not it["rel"].startswith("uploads/") and complete(it):
@@ -348,10 +370,10 @@ def fetch_prompts(items):
             return 0
 
     found = []
-    run_pool(lookup, list(todo), PROMPT_WORKERS, found.append)
+    run_pool(lookup, todo, PROMPT_WORKERS, found.append)
     print(f"  prompts: found {sum(found)}/{total}")
     if stopped:
-        print(f"  查询提示词时遇到 HTTP {stopped[0]}，已停止查询。已查到的会保存，稍后再加 --prompts 运行即可补上。",
+        print(f"  查询提示词时遇到 HTTP {stopped[0]}，已停止查询。已查到的会保存，稍后重新运行可继续补查。",
               file=sys.stderr)
 
 
@@ -368,22 +390,29 @@ def download(it):
     """Fetch one asset, verifying byte count. Returns (status, item, detail)."""
     p, want = it["path"], it["size"]
     if complete(it):
-        return ("skip", it, os.path.getsize(p))
+        return ("skip", it, want or os.path.getsize(p))
     tmp, detail = p + ".part", "interrupted"
     for attempt in range(3):
-        if STOP.is_set() or (attempt and pause(1.5 * attempt)):  # no new attempt after Ctrl+C
+        if STOP.is_set():
             break
+        wait = 1.5 * (attempt + 1)
         try:
             os.makedirs(os.path.dirname(p), exist_ok=True)
             body, err = curl(it["url"], out=tmp)
-            code = body.decode(errors="replace")[-3:]
+            code = body[-3:].decode()
             got = os.path.getsize(tmp) if os.path.exists(tmp) else 0
             if code == "200" and (got == want if want else got > 0):
                 os.replace(tmp, p)
                 return ("ok", it, got)
             detail = f"http={code} got={got} want={want} {err[:120]}".strip()
+            if code in RETRYABLE:
+                wait = retry_delay(body[:-3], wait)
+            elif code != "200":
+                break
         except OSError as e:  # e.g. on Windows an antivirus scan can briefly lock the .part file
             detail = f"{type(e).__name__}: {e}"
+        if wait > threading.TIMEOUT_MAX or (attempt < 2 and STOP.wait(wait)):
+            break
     with contextlib.suppress(OSError):
         os.remove(tmp)
     return ("cancel" if STOP.is_set() else "fail", it, detail)
@@ -469,11 +498,7 @@ def archive(args):
     except ListingIncomplete as e:  # archive what was listed rather than nothing
         assets, problem = e.assets, e.reason
         print(f"  资源清单未能读完（{problem}），先处理已列出的 {len(assets)} 个条目。", file=sys.stderr)
-    items = plan(assets)
-    cache = {r["id"]: {k: r[k] for k in GEN_KEYS if k in r} for r in old if r.get("genType") and r.get("id")}
-    for it in items:
-        it["gen"] = {**cache.get(it["id"], {}),
-                     **{k: v for k, v in it["gen"].items() if v is not None and v != ""}}
+    items = plan(assets, old)
     try:
         failures = download_all(items, args.workers)
         if args.prompts and not STOP.is_set():
@@ -497,8 +522,11 @@ def main(argv=None):
     ap.add_argument("--dest", default=DEST, help="下载目录（默认 %(default)s）")
     ap.add_argument("--ua", help="导出 cookie 的浏览器的 UA（默认按本机 Chrome 版本生成）")
     ap.add_argument("--workers", type=int, default=WORKERS, help="并发数（默认 %(default)s）")
-    ap.add_argument("--prompts", action="store_true",
-                    help="到生成文件的来源对话里查提示词等参数（每段对话最多 2 个请求，复用已保存参数）")
+    prompt_options = ap.add_mutually_exclusive_group()
+    prompt_options.add_argument("--prompts", action="store_true", default=True,
+                                help="从来源对话补查提示词和生成参数（默认开启）")
+    prompt_options.add_argument("--no-prompts", dest="prompts", action="store_false",
+                                help="跳过来源对话补查，仍保存清单或缓存中已有的生成参数")
     args = ap.parse_args(argv)
     if args.workers < 1:
         ap.error("--workers must be at least 1")

@@ -16,3 +16,7 @@ metadata.json
 *.part
 /output/
 /downloads/
+/docs/
+/reference/
+AGENTS.md
+CLAUDE.md

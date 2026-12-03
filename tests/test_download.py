@@ -31,6 +31,7 @@ class DownloaderTests(unittest.TestCase):
         self.patch(downloader, "chrome_ua", return_value="offline-test-UA")
         self.patch(downloader.shutil, "which", return_value="curl")
         self.patch(downloader.time, "sleep")
+        self.patch(downloader.STOP, "wait", side_effect=lambda timeout: downloader.STOP.is_set())
         downloader.STOP.clear()
         self.addCleanup(downloader.STOP.clear)
         # Any test that accidentally reaches a real command fails immediately.
@@ -79,6 +80,8 @@ class DownloaderTests(unittest.TestCase):
 
         def serve(url, out):
             body, error = next(pages)
+            if body[-3:] != b"200":
+                return body, error
             Path(out).write_bytes(body[:-3])
             return body[-3:], error
 
@@ -132,23 +135,31 @@ class DownloaderTests(unittest.TestCase):
     def test_manifest_retry_discards_partial_response(self):
         assets = [{"assetId": "retried"}]
         payload = json.dumps({"assets": assets}).encode()
+        attempts = iter([(18, payload[:5]), (0, payload)])
 
         def transfer(cmd, **kwargs):
-            out = cmd[cmd.index("-o") + 1]
-            partial = payload[:5]
-            if cmd[cmd.index("--retry") + 1] == "0":
-                return subprocess.CompletedProcess(cmd, 28, partial + b"200", b"timeout")
-            # curl can reset a file between attempts, but stdout keeps the partial body.
-            if out == "-":
-                body = partial + payload + b"200"
-            else:
-                Path(out).write_bytes(partial)
-                Path(out).write_bytes(payload)
-                body = b"200"
-            return subprocess.CompletedProcess(cmd, 0, body, b"timeout on first attempt")
+            self.assertEqual(cmd[cmd.index("--retry") + 1], "0")
+            status, content = next(attempts)
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(content)
+            return subprocess.CompletedProcess(cmd, status, b"HTTP/1.1 200 OK\r\n\r\n200", b"")
 
         self.process.side_effect = transfer
         self.assertEqual(downloader.fetch_manifest(), assets)
+        self.assertEqual(self.process.call_count, 2)
+
+    def test_manifest_distinguishes_empty_fields_from_wrong_types(self):
+        first = self.page([{"assetId": "listed"}], "next")
+        for final, valid in (({}, True), ({"assets": None, "nextPageToken": None}, True),
+                             ({"assets": [], "nextPageToken": ""}, True),
+                             ({"assets": {}}, False), ({"assets": False}, False), ({"nextPageToken": []}, False)):
+            pages = [first, (json.dumps(final).encode() + b"200", "")]
+            with self.subTest(final=final), mock.patch.object(downloader, "curl", side_effect=self.serve_pages(pages)):
+                if valid:
+                    self.assertEqual(downloader.fetch_manifest(), [{"assetId": "listed"}])
+                else:
+                    with self.assertRaises(downloader.ListingIncomplete) as result:
+                        downloader.fetch_manifest()
+                    self.assertEqual(result.exception.assets, [{"assetId": "listed"}])
 
     def test_complete_requires_a_regular_file_and_valid_size(self):
         directory = self.dest / "directory"
@@ -192,6 +203,16 @@ class DownloaderTests(unittest.TestCase):
         self.patch(downloader, "curl", side_effect=transfer)
         self.assertEqual(downloader.download(item)[0], "fail")
         self.assertFalse(Path(item["path"]).exists())
+
+    def test_download_retries_only_transient_http_errors(self):
+        item = self.item()
+        for code, attempts in (("401", 1), ("403", 1), ("404", 1), ("408", 3), ("503", 3), ("524", 3)):
+            response = b"HTTP/1.1 error\r\nRetry-After: 9\r\n\r\n" + code.encode()
+            with self.subTest(code=code), mock.patch.object(downloader, "curl", return_value=(response, "")) as request:
+                downloader.STOP.wait.reset_mock()
+                self.assertEqual(downloader.download(item)[0], "fail")
+                self.assertEqual(request.call_count, attempts)
+                self.assertEqual(downloader.STOP.wait.call_args_list, [mock.call(9)] * (attempts - 1))
 
     def test_metadata_keeps_valid_old_files_and_replaces_current_rows(self):
         current = self.item("current", payload=b"data")
@@ -252,15 +273,45 @@ class DownloaderTests(unittest.TestCase):
         item = self.item(payload=b"data")
         downloader.write_metadata([], [{
             "id": item["id"], "file": item["rel"], "size": 4,
-            "genType": "videoGen", "prompt": "Cached prompt", "model": "example-model",
+            "prompt": "Cached prompt", "model": "example-model",
         }])
         self.patch(downloader, "fetch_manifest", return_value=[self.asset()])
         lookup = self.patch(downloader, "chat_api", side_effect=AssertionError("Cache was ignored"))
-        downloader.main(["--prompts"])
+        for flags in ([], ["--no-prompts"]):
+            downloader.main(flags)
+            self.assertEqual(self.metadata()[0]["prompt"], "Cached prompt")
+            self.assertEqual(self.metadata()[0]["model"], "example-model")
         self.process.assert_not_called()
         lookup.assert_not_called()
-        self.assertEqual(self.metadata()[0]["prompt"], "Cached prompt")
-        self.assertEqual(self.metadata()[0]["model"], "example-model")
+
+    def test_main_prompt_lookup_options(self):
+        listed = self.asset("listed")
+        listed["mediaGenInput"] = {"videoGen": {"prompt": "From the listing"}}
+        self.item("listed", payload=b"data")
+        listing = self.patch(downloader, "fetch_manifest")
+        api = self.patch(downloader, "chat_api")
+        for asset_id, args, expected_prompt, expected_calls in (
+            ("default", [], "From the conversation", 2),
+            ("explicit", ["--prompts"], "From the conversation", 2),
+            ("disabled", ["--no-prompts"], None, 0),
+        ):
+            with self.subTest(args=args):
+                item = self.item(asset_id, payload=b"data")
+                item["gen"] = {"prompt": None, "model": ""}
+                downloader.write_metadata([item], downloader.load_metadata())
+                listing.return_value = [self.asset(asset_id), listed]
+                api.reset_mock()
+                api.side_effect = [
+                    ("200", {"responseNodes": [{"responseId": item["resp"], "parentResponseId": "human"}]}),
+                    ("200", {"responses": [{"responseId": "human", "mediaGenInput": {
+                        "videoGen": {"prompt": "From the conversation"}
+                    }}]}),
+                ]
+                downloader.main(args)
+                rows = {row["id"]: row for row in self.metadata()}
+                self.assertEqual(rows[asset_id].get("prompt"), expected_prompt)
+                self.assertEqual(rows["listed"]["prompt"], "From the listing")
+                self.assertEqual(api.call_count, expected_calls)
 
     def test_main_saves_successful_and_previous_metadata_before_failure_exit(self):
         previous = self.item("previous", payload=b"data")
@@ -275,7 +326,7 @@ class DownloaderTests(unittest.TestCase):
 
         self.patch(downloader, "curl", side_effect=transfer)
         with self.assertRaises(SystemExit) as result:
-            downloader.main(["--workers", "2"])
+            downloader.main(["--workers", "2", "--no-prompts"])
         self.assertEqual(result.exception.code, 1)
         self.assertEqual({row["id"] for row in self.metadata()}, {"previous", "good"})
 
@@ -327,7 +378,7 @@ class DownloaderTests(unittest.TestCase):
             self.assertEqual(result.exception.code, 2)
         listing.assert_not_called()
 
-    def test_curl_ends_stalled_transfers_instead_of_capping_their_duration(self):
+    def test_curl_sets_stall_and_per_attempt_timeouts(self):
         self.process.side_effect = None
         self.process.return_value = subprocess.CompletedProcess([], 0, b"200", b"")
         downloader.curl("https://example.invalid/asset", out=str(self.root / "asset"))
@@ -379,12 +430,15 @@ class DownloaderTests(unittest.TestCase):
         self.assertIn("Ctrl+C", sys.stderr.getvalue())
 
     def test_listing_retries_rate_limited_pages_then_paces_the_rest(self):
-        pages = [self.page([{"assetId": "1"}], "a"), (b"429", "rate limited"), (b"429", "rate limited"),
+        self.patch(downloader.time, "time", return_value=0)
+        self.assertEqual(downloader.retry_delay(b"Retry-After: Thu Jan  1 00:00:24 1970", 5), 24)
+        pages = [self.page([{"assetId": "1"}], "a"), (b"Retry-After: 9\r\n\r\n429", "rate limited"),
+                 (b"retry-after: Thu, 01 Jan 1970 00:00:24 GMT\r\n\r\n429", "rate limited"),
                  self.page([{"assetId": "2"}], "b"), self.page([{"assetId": "3"}])]
         self.patch(downloader, "curl", side_effect=self.serve_pages(pages))
         self.assertEqual([a["assetId"] for a in downloader.fetch_manifest()], ["1", "2", "3"])
         waits = [call.args[0] for call in downloader.time.sleep.call_args_list]
-        self.assertEqual(waits, [downloader.LISTING_BACKOFF[0], downloader.LISTING_BACKOFF[1], 1])
+        self.assertEqual(waits, [9, 24, 1])
 
     def test_listing_keeps_the_pages_read_before_a_persistent_failure(self):
         attempts = len(downloader.LISTING_BACKOFF) + 1
@@ -395,6 +449,17 @@ class DownloaderTests(unittest.TestCase):
         self.assertEqual(result.exception.assets, [{"assetId": "1"}])
         self.assertIn("HTTP 503", result.exception.reason)
         self.assertEqual(request.call_count, 1 + attempts)
+
+    def test_retry_after_beyond_the_platform_limit_defers_only_the_request(self):
+        delay = int(downloader.threading.TIMEOUT_MAX) + 1
+        response = f"Retry-After: {delay}\r\n\r\n429".encode()
+        request = self.patch(downloader, "curl", return_value=(response, "rate limited"))
+        page, code, _, limited = downloader.fetch_page("https://example.invalid/page", 1)
+        self.assertEqual((page, code, limited), (None, "429", True))
+        self.assertEqual(downloader.download(self.item())[0], "fail")
+        self.assertEqual(request.call_count, 2)
+        downloader.time.sleep.assert_not_called()
+        downloader.STOP.wait.assert_not_called()
 
     def test_listing_does_not_retry_authentication_errors(self):
         request = self.patch(downloader, "curl", side_effect=self.serve_pages([(b"401", "unauthorized")]))
@@ -411,24 +476,49 @@ class DownloaderTests(unittest.TestCase):
         self.assertIn("JSON", sys.stderr.getvalue())
 
     def test_main_archives_a_partial_listing_and_exits_1(self):
+        asset = self.asset("listed")
         self.patch(downloader, "fetch_manifest",
-                   side_effect=downloader.ListingIncomplete([self.asset("listed")], "page 2: HTTP 429"))
+                   side_effect=downloader.ListingIncomplete([asset], "page 2: HTTP 429"))
 
         def transfer(url, out):
             Path(out).write_bytes(b"data")
             return b"200", ""
 
         self.patch(downloader, "curl", side_effect=transfer)
+        self.patch(downloader, "chat_api", side_effect=[
+            ("200", {"responseNodes": [{"responseId": asset["responseId"], "parentResponseId": "human"}]}),
+            ("200", {"responses": [{"responseId": "human", "mediaGenInput": {
+                "videoGen": {"prompt": "A quiet sea"}
+            }}]}),
+        ])
         with self.assertRaises(SystemExit) as result:
             downloader.main([])
         self.assertEqual(result.exception.code, 1)
-        self.assertEqual([row["id"] for row in self.metadata()], ["listed"])
+        self.assertEqual([(row["id"], row["prompt"]) for row in self.metadata()], [("listed", "A quiet sea")])
         self.assertIn("page 2: HTTP 429", sys.stderr.getvalue())
 
     def test_plan_lengthens_the_id_prefix_on_a_name_collision(self):
         items = downloader.plan([self.asset("abcdefgh-1111"), self.asset("abcdefgh-2222")])
         self.assertEqual([Path(item["rel"]).name for item in items],
                          ["20260102-030405_abcdefgh.mp4", "20260102-030405_abcdefgh-222.mp4"])
+
+    def test_main_preserves_file_owners_across_partial_and_reordered_listings(self):
+        a, b = self.asset("abcd1234-1111"), self.asset("abcd1234-2222")
+        self.patch(downloader, "fetch_manifest", side_effect=[[a], [b], [b, a]])
+
+        def transfer(url, out):
+            Path(out).write_bytes(b"AAAA" if a["assetId"] in url else b"BBBB")
+            return b"200", ""
+
+        request = self.patch(downloader, "curl", side_effect=transfer)
+        for _ in range(3):
+            downloader.main(["--no-prompts"])
+        self.assertEqual(request.call_count, 2)
+        paths = {r["id"]: r["file"] for r in self.metadata()}
+        self.assertEqual((self.dest / paths[a["assetId"]]).read_bytes(), b"AAAA")
+        self.assertEqual((self.dest / paths[b["assetId"]]).read_bytes(), b"BBBB")
+        kept = [r for r in self.metadata() if r["id"] == b["assetId"]]
+        self.assertEqual(downloader.plan([b], kept)[0]["rel"], paths[b["assetId"]])
 
     def test_plan_skips_malformed_entries_and_neutralises_names(self):
         missing_key = self.asset("missing-key")
