@@ -1,5 +1,7 @@
 # Grok Imagine Downloader
 
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3978a8?style=flat)](pyproject.toml) ![macOS | Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-30363d?style=flat) [![离线检查](https://img.shields.io/github/actions/workflow/status/syy674998887/grok-imagine-downloader/tests.yml?branch=main&label=Tests&style=flat)](https://github.com/syy674998887/grok-imagine-downloader/actions/workflows/tests.yml) [![MIT 许可证](https://img.shields.io/github/license/syy674998887/grok-imagine-downloader?label=License&color=2e8555&style=flat)](LICENSE)
+
 [English](README.md) | 简体中文
 
 轻量命令行工具，将 Grok Imagine 媒体下载到本地，并将可获取的提示词和生成参数写入 `metadata.json`。面向 macOS 和 Windows，使用 Python 标准库和系统中的 `curl`，无需第三方 Python 依赖。

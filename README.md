@@ -1,5 +1,7 @@
 # Grok Imagine Downloader
 
+[![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3978a8?style=flat)](pyproject.toml) ![macOS | Windows](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-30363d?style=flat) [![Offline checks](https://img.shields.io/github/actions/workflow/status/syy674998887/grok-imagine-downloader/tests.yml?branch=main&label=Tests&style=flat)](https://github.com/syy674998887/grok-imagine-downloader/actions/workflows/tests.yml) [![MIT License](https://img.shields.io/github/license/syy674998887/grok-imagine-downloader?label=License&color=2e8555&style=flat)](LICENSE)
+
 English | [简体中文](README.zh-CN.md)
 
 A lightweight command-line tool that downloads your Grok Imagine media and saves available prompts and generation settings in `metadata.json`. It uses Python's standard library and the system `curl` on macOS and Windows.
